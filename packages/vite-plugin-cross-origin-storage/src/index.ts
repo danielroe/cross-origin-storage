@@ -27,6 +27,12 @@ const SPECIFIER_VERSION = 'cos1'
  */
 export const RECIPE: number = 1
 
+/**
+ * The namespace of a module that bundles to nothing, for the imports of it
+ * that bind one. Such a module gets no chunk, so nothing empty is stored.
+ */
+const EMPTY_NAMESPACE = 'Object.freeze(Object.create(null))'
+
 // Resolve the loader entry next to this module: `.mjs` when built (dist),
 // `.ts` when run from source (tests). The plugin rolldown-bundles whichever
 // exists into the injected `<script>`.
@@ -159,6 +165,16 @@ interface SourceLiteral {
   value: string
   start: number
   end: number
+  /** The import or export the literal is the source of, where it has one. */
+  owner?: {
+    type: string
+    start: number
+    end: number
+    /** The kind and local name of each binding an import declares. */
+    bindings: Array<{ type: string, local?: string }>
+    /** The name an `export * as <name> from` declares. */
+    exported?: string
+  }
 }
 
 type ScriptLang = 'js' | 'jsx' | 'ts' | 'tsx'
@@ -250,12 +266,23 @@ function collectImportSources(code: string): SourceLiteral[] {
       }
       return
     }
-    const record = node as Record<string, unknown> & { type?: string }
+    const record = node as Record<string, unknown> & { type?: string, start?: number, end?: number }
     if (record.type === 'ImportDeclaration' || record.type === 'ExportNamedDeclaration'
       || record.type === 'ExportAllDeclaration' || record.type === 'ImportExpression') {
       const source = stringLiteral(record.source)
       if (source) {
-        sources.push(source)
+        const specifiers = (record.specifiers ?? []) as Array<{ type: string, local?: { name?: string } }>
+        const exported = (record.exported as { name?: string } | null | undefined)?.name
+        sources.push({
+          ...source,
+          owner: {
+            type: record.type,
+            start: record.start!,
+            end: record.end!,
+            bindings: specifiers.map(specifier => ({ type: specifier.type, local: specifier.local?.name })),
+            exported,
+          },
+        })
       }
     }
     // `import.meta.resolve()` takes a specifier too; asset references use it.
@@ -285,7 +312,7 @@ function collectImportSources(code: string): SourceLiteral[] {
  */
 function rewriteSpecifiers(
   code: string,
-  rewrites: Map<string, string>,
+  rewrites: Map<string, string | null>,
   fileName: string,
   withMap: boolean,
 ): { code: string, map?: SourceMap } {
@@ -296,10 +323,38 @@ function rewriteSpecifiers(
   }
 
   const magic = new MagicString(code)
-  for (const { value, start, end } of edits) {
+  for (const { value, start, end, owner } of edits) {
+    const specifier = rewrites.get(value)
+    // `null` stands for a module that bundles to nothing. Importing it or
+    // re-exporting from it binds nothing, so the statement goes, except for a
+    // namespace, which becomes an empty object. A dynamic import of it
+    // resolves to that empty object too.
+    if (specifier === null) {
+      const binding = owner?.bindings.length === 1 && owner.bindings[0]!.type === 'ImportNamespaceSpecifier'
+        ? owner.bindings[0]!.local
+        : undefined
+      if (owner?.type === 'ImportDeclaration' && binding) {
+        magic.overwrite(owner.start, owner.end, `const ${binding}=${EMPTY_NAMESPACE};`)
+        continue
+      }
+      if (owner?.type === 'ExportAllDeclaration' && owner.exported) {
+        magic.overwrite(owner.start, owner.end, `export const ${owner.exported}=${EMPTY_NAMESPACE};`)
+        continue
+      }
+      if (!owner?.bindings.length && (owner?.type === 'ImportDeclaration'
+        || owner?.type === 'ExportAllDeclaration' || owner?.type === 'ExportNamedDeclaration')) {
+        magic.remove(owner.start, owner.end)
+        continue
+      }
+      if (owner?.type === 'ImportExpression') {
+        magic.overwrite(owner.start, owner.end, `Promise.resolve(${EMPTY_NAMESPACE})`)
+        continue
+      }
+      throw new Error(`[cos] cannot drop an import of the empty module ${value}`)
+    }
     // start/end span the literal including its quotes; preserve the quote char.
     const quote = code[start]
-    magic.overwrite(start, end, `${quote}${rewrites.get(value)!}${quote}`)
+    magic.overwrite(start, end, `${quote}${specifier!}${quote}`)
   }
 
   return {
@@ -461,15 +516,16 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
       // its dependencies have been. Modules in an import cycle cannot wait for
       // each other, so a cycle is hashed as a group: its members import each
       // other as `cos1:<group hash>-<n>`, and each is still stored under its
-      // own content hash.
-      const specifiers = new Map<string, string>()
+      // own content hash. A module that bundles to nothing gets no chunk and
+      // the specifier `null`, and the imports of it are dropped.
+      const specifiers = new Map<string, string | null>()
       const managed: CosManifest['chunks'] = {}
       const emitted = new Set<string>()
 
       // Standalone cos chunks have no downstream sourcemap, so none is kept.
-      const rewriteDeps = (id: string, specifierOf: (dep: string) => string): string => {
+      const rewriteDeps = (id: string, specifierOf: (dep: string) => string | null): string => {
         const { code, deps, assets } = raw.get(id)!
-        const rewrites = new Map(deps.map(dep => [`cos-dep:${dep}`, specifierOf(dep)]))
+        const rewrites = new Map<string, string | null>(deps.map(dep => [`cos-dep:${dep}`, specifierOf(dep)]))
         for (const file of assets) {
           rewrites.set(`cos-asset:${file}`, assetSpecifiers.get(`cos-asset:${file}`)!)
         }
@@ -490,7 +546,13 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
       for (const component of stronglyConnectedComponents([...raw.keys()], id => raw.get(id)!.deps)) {
         const [first] = component
         if (component.length === 1 && !raw.get(first)!.deps.includes(first)) {
-          emit(first, rewriteDeps(first, dep => specifiers.get(dep)!))
+          const code = rewriteDeps(first, dep => specifiers.get(dep)!)
+          if (code.trim()) {
+            emit(first, code)
+          }
+          else {
+            specifiers.set(first, null)
+          }
           continue
         }
 
@@ -501,7 +563,7 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
           .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
           .map(([, id]) => id)
         const placeholders = new Map(members.map((id, n) => [id, `cos-cycle:${n}`]))
-        const drafts = members.map(id => rewriteDeps(id, dep => specifiers.get(dep) ?? placeholders.get(dep)!))
+        const drafts = members.map(id => rewriteDeps(id, dep => specifiers.has(dep) ? specifiers.get(dep)! : placeholders.get(dep)!))
         const group = contentSpecifier(createHash('sha256').update(JSON.stringify(drafts)).digest('hex'))
         const memberSpecifiers = new Map(members.map((_, n) => [`cos-cycle:${n}`, `${group}-${n}`]))
         members.forEach((id, n) => {
@@ -511,7 +573,7 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
 
       // App chunks only reference the packages the app imported directly,
       // externalised as `cos-ext:<id>` by this plugin's `resolveId`.
-      const appRewrites = new Map<string, string>()
+      const appRewrites = new Map<string, string | null>()
       for (const id of collected) {
         appRewrites.set(`cos-ext:${id}`, specifiers.get(id)!)
       }
