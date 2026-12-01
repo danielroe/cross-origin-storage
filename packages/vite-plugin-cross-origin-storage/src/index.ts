@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, extname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { init as initCjsLexer, parse as parseCjs } from 'cjs-module-lexer'
 import MagicString from 'magic-string'
 import { rolldown } from 'rolldown'
 import { parseAst } from 'rolldown/parseAst'
@@ -25,7 +27,10 @@ const SPECIFIER_VERSION = 'cos1'
  * chunk's bytes. It increases whenever the chunks emitted for the same source
  * change, and only in a minor release.
  */
-export const RECIPE: number = 1
+export const RECIPE: number = 2
+
+/** Id of the ES module wrapper that gives a CommonJS module named exports. */
+const CJS_WRAPPER = '\0cos-cjs-wrapper.mjs'
 
 // Resolve the loader entry next to this module: `.mjs` when built (dist),
 // `.ts` when run from source (tests). The plugin rolldown-bundles whichever
@@ -308,6 +313,66 @@ function rewriteSpecifiers(
   }
 }
 
+const ESM_SYNTAX = new Set(['ImportDeclaration', 'ExportNamedDeclaration', 'ExportDefaultDeclaration', 'ExportAllDeclaration'])
+
+/**
+ * The names a CommonJS module exports, detected the way Node detects them when
+ * an ES module imports one, following `module.exports = require(…)`. Returns
+ * `undefined` for a module that is not CommonJS or exports no names.
+ */
+async function cjsExportNames(file: string): Promise<string[] | undefined> {
+  if (!/\.c?js$/.test(file)) {
+    return undefined
+  }
+  let source: string
+  try {
+    source = readFileSync(file, 'utf8')
+    if (parseAst(source).body.some(node => ESM_SYNTAX.has(node.type))) {
+      return undefined
+    }
+  }
+  catch {
+    return undefined
+  }
+
+  await initCjsLexer()
+  const names = new Set<string>()
+  const seen = new Set<string>()
+  const visit = (path: string, code: string): void => {
+    if (seen.has(path)) {
+      return
+    }
+    seen.add(path)
+    const { exports, reexports } = parseCjs(code)
+    exports.forEach(name => names.add(name))
+    const requireFrom = createRequire(path)
+    for (const specifier of reexports) {
+      try {
+        const target = requireFrom.resolve(specifier)
+        visit(target, readFileSync(target, 'utf8'))
+      }
+      catch {
+        // A re-export that does not resolve contributes no names.
+      }
+    }
+  }
+  visit(file, source)
+  names.delete('default')
+  names.delete('__esModule')
+  const valid = [...names].filter(name => /^[a-z_$][\w$]*$/i.test(name)).sort()
+  return valid.length ? valid : undefined
+}
+
+/** An ES module that re-exports a CommonJS module's `module.exports` under its names. */
+function cjsWrapper(file: string, names: string[]): string {
+  return [
+    `import m from ${JSON.stringify(file)}`,
+    'export default m',
+    ...names.map((name, n) => `const e${n} = m.${name}`),
+    `export { ${names.map((name, n) => `e${n} as ${name}`).join(', ')} }`,
+  ].join('\n')
+}
+
 function joinBase(base: string, assetsDir: string): string {
   const prefix = base.endsWith('/') ? base : `${base}/`
   const dir = assetsDir.replace(/^\/+|\/+$/g, '')
@@ -377,11 +442,25 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
         const assets = new Set<string>()
         let code: string
         try {
+          // A CommonJS module only has a default export once bundled, so it is
+          // built through a wrapper that also exports its names, the way Node
+          // and Vite's dev server let an ES module import them.
+          const cjsNames = await cjsExportNames(input)
           const builder = await rolldown({
-            input,
+            input: cjsNames ? CJS_WRAPPER : input,
             platform: 'browser',
             treeshake: false,
             plugins: [{
+              name: 'cos-cjs-wrapper',
+              resolveId: {
+                filter: { id: /^\0cos-cjs-wrapper\.mjs$/ },
+                handler: id => id,
+              },
+              load: {
+                filter: { id: /^\0cos-cjs-wrapper\.mjs$/ },
+                handler: () => cjsWrapper(input, cjsNames!),
+              },
+            }, {
               name: 'cos-externalise-deps',
               transform: {
                 filter: { moduleType: ['js', 'jsx', 'ts', 'tsx'], code: 'import.meta.url' },
@@ -395,6 +474,11 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
                 // A `require()` cannot load an ES module chunk, so required
                 // files are bundled into the chunk that requires them.
                 if (!importer || (kind !== 'import-statement' && kind !== 'dynamic-import')) {
+                  return null
+                }
+                // The wrapper's import of its CommonJS module is that module,
+                // bundled into the same chunk.
+                if (importer === CJS_WRAPPER) {
                   return null
                 }
                 const dep = await this.resolve(id, importer, { skipSelf: true })

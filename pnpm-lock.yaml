@@ -237,6 +237,9 @@ importers:
 
   packages/vite-plugin-cross-origin-storage:
     dependencies:
+      cjs-module-lexer:
+        specifier: ^2.3.0
+        version: 2.3.0
       magic-string:
         specifier: ^1.0.0
         version: 1.4.5
