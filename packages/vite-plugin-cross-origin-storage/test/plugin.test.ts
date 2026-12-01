@@ -528,6 +528,45 @@ describe('cosPlugin with package-internal imports', () => {
     expect(cjs.default).toEqual({ answer: 42, mode: 'production' })
   }, 120_000)
 
+  it('loads a package that is required from another package or the app from its own chunk', async () => {
+    writePackage('cos-fixture-singleton', {
+      'package.json': '{"name":"cos-fixture-singleton","main":"index.js"}',
+      'index.js': 'exports.instance = { id: "cos-fixture-singleton" }\n',
+    })
+    writePackage('cos-fixture-requirer', {
+      'package.json': '{"name":"cos-fixture-requirer","main":"index.js"}',
+      'index.js': 'const singleton = require("cos-fixture-singleton")\nexports.isShared = other => other === singleton.instance\n',
+    })
+    // Not managed, so the app bundles it, `require()` and all.
+    writePackage('cos-fixture-app-cjs', {
+      'package.json': '{"name":"cos-fixture-app-cjs","main":"index.js"}',
+      'index.js': 'module.exports = require("cos-fixture-singleton")\n',
+    })
+    const app = await buildApp(
+      [
+        'import { isShared } from "cos-fixture-requirer"',
+        'import legacy from "cos-fixture-app-cjs"',
+        'document.title = String(isShared(legacy.instance))',
+        '',
+      ].join('\n'),
+      ['cos-fixture-singleton', 'cos-fixture-requirer'],
+      [],
+    )
+    const chunks = app.cosChunks()
+    expect(chunks).toHaveLength(2)
+    const singleton = chunks.find(file => app.read(file).includes('cos-fixture-singleton'))!
+    const requirer = chunks.find(file => file !== singleton)!
+    // The requiring package imports the singleton's chunk and does not carry
+    // a copy of it.
+    expect(app.specifiersOf(requirer)).toEqual([`cos1:${singleton.replace('.js', '')}`])
+    expect(app.read(requirer)).not.toContain('cos-fixture-singleton')
+    // The app's own `require()` loads the same chunk.
+    for (const file of app.appChunks()) {
+      expect(app.read(file)).not.toContain('cos-ext:')
+    }
+    expect(app.appChunks().flatMap(app.specifiersOf)).toContain(`cos1:${singleton.replace('.js', '')}`)
+  }, 120_000)
+
   it('inlines the stand-in for a browser field\'s false', async () => {
     writePackage('cos-fixture-browser-false', {
       'package.json': '{"name":"cos-fixture-browser-false","type":"module","main":"index.js","browser":{"path":false}}',
