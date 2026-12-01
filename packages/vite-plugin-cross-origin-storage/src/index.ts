@@ -316,6 +316,20 @@ function rewriteSpecifiers(
 const ESM_SYNTAX = new Set(['ImportDeclaration', 'ExportNamedDeclaration', 'ExportDefaultDeclaration', 'ExportAllDeclaration'])
 
 /**
+ * Whether a JavaScript source is CommonJS: it has no import or export
+ * declaration. Source that does not parse as an ES module, for example
+ * because of a top-level `return`, counts as CommonJS.
+ */
+function isCommonJs(source: string): boolean {
+  try {
+    return !parseAst(source).body.some(node => ESM_SYNTAX.has(node.type))
+  }
+  catch {
+    return true
+  }
+}
+
+/**
  * The names a CommonJS module exports, detected the way Node detects them when
  * an ES module imports one, following `module.exports = require(…)`. Returns
  * `undefined` for a module that is not CommonJS or exports no names.
@@ -327,11 +341,11 @@ async function cjsExportNames(file: string): Promise<string[] | undefined> {
   let source: string
   try {
     source = readFileSync(file, 'utf8')
-    if (parseAst(source).body.some(node => ESM_SYNTAX.has(node.type))) {
-      return undefined
-    }
   }
   catch {
+    return undefined
+  }
+  if (!isCommonJs(source)) {
     return undefined
   }
 
