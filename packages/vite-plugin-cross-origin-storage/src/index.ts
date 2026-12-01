@@ -28,10 +28,10 @@ const SPECIFIER_VERSION = 'cos1'
 export const RECIPE: number = 1
 
 /**
- * What a dynamic import of a module that bundles to nothing resolves to: an
- * empty namespace. Such a module gets no chunk, so nothing empty is stored.
+ * The namespace of a module that bundles to nothing, for the imports of it
+ * that bind one. Such a module gets no chunk, so nothing empty is stored.
  */
-const EMPTY_NAMESPACE = 'Promise.resolve(Object.freeze(Object.create(null)))'
+const EMPTY_NAMESPACE = 'Object.freeze(Object.create(null))'
 
 // Resolve the loader entry next to this module: `.mjs` when built (dist),
 // `.ts` when run from source (tests). The plugin rolldown-bundles whichever
@@ -166,7 +166,15 @@ interface SourceLiteral {
   start: number
   end: number
   /** The import or export the literal is the source of, where it has one. */
-  owner?: { type: string, start: number, end: number }
+  owner?: {
+    type: string
+    start: number
+    end: number
+    /** The kind and local name of each binding an import declares. */
+    bindings: Array<{ type: string, local?: string }>
+    /** The name an `export * as <name> from` declares. */
+    exported?: string
+  }
 }
 
 type ScriptLang = 'js' | 'jsx' | 'ts' | 'tsx'
@@ -263,7 +271,18 @@ function collectImportSources(code: string): SourceLiteral[] {
       || record.type === 'ExportAllDeclaration' || record.type === 'ImportExpression') {
       const source = stringLiteral(record.source)
       if (source) {
-        sources.push({ ...source, owner: { type: record.type, start: record.start!, end: record.end! } })
+        const specifiers = (record.specifiers ?? []) as Array<{ type: string, local?: { name?: string } }>
+        const exported = (record.exported as { name?: string } | null | undefined)?.name
+        sources.push({
+          ...source,
+          owner: {
+            type: record.type,
+            start: record.start!,
+            end: record.end!,
+            bindings: specifiers.map(specifier => ({ type: specifier.type, local: specifier.local?.name })),
+            exported,
+          },
+        })
       }
     }
     // `import.meta.resolve()` takes a specifier too; asset references use it.
@@ -306,16 +325,29 @@ function rewriteSpecifiers(
   const magic = new MagicString(code)
   for (const { value, start, end, owner } of edits) {
     const specifier = rewrites.get(value)
-    // `null` stands for a module that bundles to nothing: importing it, or
-    // re-exporting all of it, does nothing, and a dynamic import of it
-    // resolves to an empty namespace.
+    // `null` stands for a module that bundles to nothing. Importing it or
+    // re-exporting from it binds nothing, so the statement goes, except for a
+    // namespace, which becomes an empty object. A dynamic import of it
+    // resolves to that empty object too.
     if (specifier === null) {
-      if (owner?.type === 'ImportDeclaration' || owner?.type === 'ExportAllDeclaration') {
+      const binding = owner?.bindings.length === 1 && owner.bindings[0]!.type === 'ImportNamespaceSpecifier'
+        ? owner.bindings[0]!.local
+        : undefined
+      if (owner?.type === 'ImportDeclaration' && binding) {
+        magic.overwrite(owner.start, owner.end, `const ${binding}=${EMPTY_NAMESPACE};`)
+        continue
+      }
+      if (owner?.type === 'ExportAllDeclaration' && owner.exported) {
+        magic.overwrite(owner.start, owner.end, `export const ${owner.exported}=${EMPTY_NAMESPACE};`)
+        continue
+      }
+      if (!owner?.bindings.length && (owner?.type === 'ImportDeclaration'
+        || owner?.type === 'ExportAllDeclaration' || owner?.type === 'ExportNamedDeclaration')) {
         magic.remove(owner.start, owner.end)
         continue
       }
       if (owner?.type === 'ImportExpression') {
-        magic.overwrite(owner.start, owner.end, EMPTY_NAMESPACE)
+        magic.overwrite(owner.start, owner.end, `Promise.resolve(${EMPTY_NAMESPACE})`)
         continue
       }
       throw new Error(`[cos] cannot drop an import of the empty module ${value}`)

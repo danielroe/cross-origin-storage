@@ -501,7 +501,17 @@ describe('cosPlugin with package-internal imports', () => {
   it('emits no chunk for a module that bundles to nothing', async () => {
     writePackage('cos-fixture-empty', {
       'package.json': '{"name":"cos-fixture-empty","type":"module","main":"index.js"}',
-      'index.js': 'import "./types.js"\nexport * from "./types.js"\nexport const answer = 42\nexport const types = () => import("./types.js")\n',
+      'index.js': [
+        'import "./types.js"',
+        'import * as namespace from "./types.js"',
+        'export * from "./types.js"',
+        'export * as reexported from "./types.js"',
+        'export {} from "./types.js"',
+        'export const answer = 42',
+        'export const keys = () => Object.keys(namespace)',
+        'export const types = () => import("./types.js")',
+        '',
+      ].join('\n'),
       'types.js': '// Types only.\nexport {}\n',
     })
     const app = await buildApp(
@@ -515,6 +525,8 @@ describe('cosPlugin with package-internal imports', () => {
     expect(code).not.toContain('cos1:')
     const empty = await import(/* @vite-ignore */ `data:text/javascript,${encodeURIComponent(code)}`)
     expect(empty.answer).toBe(42)
+    expect(empty.keys()).toEqual([])
+    expect(Object.keys(empty.reexported)).toEqual([])
     expect(Object.keys(await empty.types())).toEqual([])
   }, 120_000)
 
