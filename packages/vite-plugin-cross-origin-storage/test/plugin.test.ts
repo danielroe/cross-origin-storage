@@ -580,6 +580,34 @@ describe('cosPlugin with package-internal imports', () => {
     expect(app.appChunks().flatMap(app.specifiersOf)).toContain(`cos1:${singleton.replace('.js', '')}`)
   }, 120_000)
 
+  it('passes `module.exports` or the namespace to `require()`', async () => {
+    writePackage('cos-fixture-function', {
+      'package.json': '{"name":"cos-fixture-function","main":"index.js"}',
+      'index.js': 'module.exports = function greet() {\n  return "hi"\n}\n',
+    })
+    writePackage('cos-fixture-esm', {
+      'package.json': '{"name":"cos-fixture-esm","type":"module","main":"index.js"}',
+      'index.js': 'export const value = 1\nexport default "fallback"\n',
+    })
+    writePackage('cos-fixture-calls', {
+      'package.json': '{"name":"cos-fixture-calls","main":"index.js"}',
+      'index.js': 'const greet = require("cos-fixture-function")\nconst esm = require("cos-fixture-esm")\nexports.result = [typeof greet, greet(), esm.value, esm.default].join(" ")\n',
+    })
+    const app = await buildApp(
+      'import { result } from "cos-fixture-calls"\ndocument.title = result\n',
+      ['cos-fixture-calls'],
+      [],
+    )
+    // Load a chunk with each `cos1:` import inlined as a `data:` URL.
+    const inline = (file: string): string => app.read(file).replace(
+      /cos1:([a-f0-9]{64})/g,
+      (_, hash: string) => `data:text/javascript,${encodeURIComponent(inline(`${hash}.js`))}`,
+    )
+    const calls = app.cosChunks().find(file => app.read(file).includes('result'))!
+    const { result } = await import(/* @vite-ignore */ `data:text/javascript,${encodeURIComponent(inline(calls))}`)
+    expect(result).toBe('function hi 1 fallback')
+  }, 120_000)
+
   it('inlines the stand-in for a browser field\'s false', async () => {
     writePackage('cos-fixture-browser-false', {
       'package.json': '{"name":"cos-fixture-browser-false","type":"module","main":"index.js","browser":{"path":false}}',

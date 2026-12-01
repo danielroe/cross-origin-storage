@@ -47,6 +47,23 @@ function requireProxyTarget(id: string): string {
   return id.slice(REQUIRE_PROXY.length, -'.mjs'.length)
 }
 
+/**
+ * The proxy for a `require()` of `target`, imported as `specifier`. Its
+ * `module.exports` export is what the `require()` returns: the default export,
+ * which holds `module.exports`, of a CommonJS module, and the namespace of an
+ * ES module, as in Node.
+ */
+function requireProxy(specifier: string, target: string): string {
+  let cjs = false
+  try {
+    cjs = /\.c?js$/.test(target) && isCommonJs(readFileSync(target, 'utf8'))
+  }
+  catch {
+    // A target that cannot be read is treated as an ES module.
+  }
+  return `import ${cjs ? 'm' : '* as m'} from ${JSON.stringify(specifier)}\nexport { m as "module.exports" }\n`
+}
+
 /** Whether a specifier names a package, as opposed to a path or a virtual module. */
 function isBareSpecifier(id: string): boolean {
   return !/^(?:[./\0#]|[a-z][a-z\d+.-]*:)/i.test(id)
@@ -464,7 +481,8 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
     load: {
       filter: { id: /^\0cos-require:/ },
       handler(id) {
-        return `export * from ${JSON.stringify(`cos-ext:${requireProxyTarget(id)}`)}\n`
+        const target = requireProxyTarget(id)
+        return requireProxy(`cos-ext:${target}`, target)
       },
     },
     async generateBundle(_outputOptions, bundle) {
@@ -513,7 +531,7 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
               name: 'cos-require-proxy',
               load: {
                 filter: { id: /^\0cos-require:/ },
-                handler: id => `export * from ${JSON.stringify(requireProxyTarget(id))}\n`,
+                handler: id => requireProxy(requireProxyTarget(id), requireProxyTarget(id)),
               },
             }, {
               name: 'cos-externalise-deps',
