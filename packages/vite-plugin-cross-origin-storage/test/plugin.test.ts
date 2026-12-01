@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { build } from 'vite'
 import { build as build7 } from 'vite7'
+import { parseAst } from 'rolldown/parseAst'
 import { cosPlugin, RECIPE } from '../src/index'
 import type { Alias, Plugin } from 'vite'
 
@@ -75,6 +76,16 @@ async function buildApp(
     specifiersOf: file => specifiers(read(file)),
     html: () => readFileSync(join(outDir, 'index.html'), 'utf8'),
   }
+}
+
+/**
+ * The names a chunk exports, read from its source. An `import()` under vitest
+ * would also show a default export's properties as named exports.
+ */
+function exportNames(code: string): string[] {
+  return parseAst(code).body.flatMap(node => node.type === 'ExportNamedDeclaration'
+    ? node.specifiers.map(specifier => (specifier.exported as { name?: string, value?: string }).name ?? (specifier.exported as { value: string }).value)
+    : [])
 }
 
 /** Write a package into `parent`, by default the `node_modules` the scratch apps resolve from. */
@@ -511,7 +522,8 @@ describe('cosPlugin with package-internal imports', () => {
   it('gives a CommonJS module its named exports', async () => {
     writePackage('cos-fixture-cjs-named', {
       'package.json': '{"name":"cos-fixture-cjs-named","main":"index.js"}',
-      'index.js': 'if (process.env.NODE_ENV === "production") module.exports = require("./prod.js")\nelse module.exports = require("./dev.js")\n',
+      // The top-level `return` is CommonJS only, so this does not parse as an ES module.
+      'index.js': 'if (process.env.NODE_ENV === "production") module.exports = require("./prod.js")\nelse module.exports = require("./dev.js")\nif (typeof module === "object") return\n',
       'prod.js': 'exports.answer = 42\nexports.mode = "production"\n',
       'dev.js': 'exports.answer = 42\nexports.mode = "development"\n',
     })
@@ -522,6 +534,7 @@ describe('cosPlugin with package-internal imports', () => {
     )
     const [chunk, ...rest] = app.cosChunks()
     expect(rest).toEqual([])
+    expect(exportNames(app.read(chunk!)).sort()).toEqual(['answer', 'default', 'mode'])
     const cjs = await import(/* @vite-ignore */ `data:text/javascript,${encodeURIComponent(app.read(chunk!))}`)
     expect(cjs.answer).toBe(42)
     expect(cjs.mode).toBe('production')
