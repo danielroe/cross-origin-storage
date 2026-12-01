@@ -56,6 +56,7 @@
     "vite": "^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0"
   },
   "dependencies": {
+    "cjs-module-lexer": "^2.3.0",
     "magic-string": "^1.0.0",
     "rolldown": "1.2.14"
   },

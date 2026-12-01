@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { build } from 'vite'
 import { build as build7 } from 'vite7'
+import { parseAst } from 'rolldown/parseAst'
 import { cosPlugin, RECIPE } from '../src/index'
 import type { Alias, Plugin } from 'vite'
 
@@ -75,6 +76,16 @@ async function buildApp(
     specifiersOf: file => specifiers(read(file)),
     html: () => readFileSync(join(outDir, 'index.html'), 'utf8'),
   }
+}
+
+/**
+ * The names a chunk exports, read from its source. An `import()` under vitest
+ * would also show a default export's properties as named exports.
+ */
+function exportNames(code: string): string[] {
+  return parseAst(code).body.flatMap(node => node.type === 'ExportNamedDeclaration'
+    ? node.specifiers.map(specifier => (specifier.exported as { name?: string, value?: string }).name ?? (specifier.exported as { value: string }).value)
+    : [])
 }
 
 /** Write a package into `parent`, by default the `node_modules` the scratch apps resolve from. */
@@ -159,6 +170,14 @@ describe('cosPlugin build recipe', () => {
       'c2260d0a2ba5901e46b9f5b709412aff4b8b3e84c4a603a917f7022a5977aa3b.js',
       'e8eb5e008fa81a6343b04245dbe7c77a4ef141d289046d0e54c73500591d94a9.js',
     ],
+    2: [
+      '03b65d34f4a014c61e6b5abc313e09d0bd79c3889be73af8c7d91e45ffe7beca.js',
+      '1238c89cbfac707dd3ce0db573f83b3de990e1ad6a6e44ecf0c63ddb3bb72626.js',
+      '1905bb7022c8eb78836efe3974af74f3d96c6644fae43bdb40d735a411a6865c.js',
+      '6e0f66c079a5abba1bd12252b27405b0a1bee6691385a1bf55266219807844f4.js',
+      'a30a278c91939a66b728a0bd74b372a120292482ef13bea7eeb75e73b6462452.js',
+      'c2260d0a2ba5901e46b9f5b709412aff4b8b3e84c4a603a917f7022a5977aa3b.js',
+    ],
   }
 
   it('emits the chunks recorded for the current recipe', async () => {
@@ -211,8 +230,10 @@ describe('cosPlugin build recipe', () => {
   }, 120_000)
 
   it('records different chunks for every recipe', () => {
-    const all = Object.values(recipes).flat()
-    expect(new Set(all).size).toBe(all.length)
+    // A recipe can leave some modules' bytes as they were, so only the sets
+    // of chunks have to differ.
+    const sets = Object.values(recipes).map(chunks => JSON.stringify([...chunks].sort()))
+    expect(new Set(sets).size).toBe(sets.length)
   })
 })
 
@@ -496,6 +517,28 @@ describe('cosPlugin with package-internal imports', () => {
     expect(rest).toEqual([])
     const { default: cjs } = await import(/* @vite-ignore */ `data:text/javascript,${encodeURIComponent(app.read(chunk!))}`)
     expect(cjs.value).toBe(42)
+  }, 120_000)
+
+  it('gives a CommonJS module its named exports', async () => {
+    writePackage('cos-fixture-cjs-named', {
+      'package.json': '{"name":"cos-fixture-cjs-named","main":"index.js"}',
+      // The top-level `return` is CommonJS only, so this does not parse as an ES module.
+      'index.js': 'if (process.env.NODE_ENV === "production") module.exports = require("./prod.js")\nelse module.exports = require("./dev.js")\nif (typeof module === "object") return\n',
+      'prod.js': 'exports.answer = 42\nexports.mode = "production"\n',
+      'dev.js': 'exports.answer = 42\nexports.mode = "development"\n',
+    })
+    const app = await buildApp(
+      'import { answer, mode } from "cos-fixture-cjs-named"\ndocument.title = `${answer} ${mode}`\n',
+      ['cos-fixture-cjs-named'],
+      [],
+    )
+    const [chunk, ...rest] = app.cosChunks()
+    expect(rest).toEqual([])
+    expect(exportNames(app.read(chunk!)).sort()).toEqual(['answer', 'default', 'mode'])
+    const cjs = await import(/* @vite-ignore */ `data:text/javascript,${encodeURIComponent(app.read(chunk!))}`)
+    expect(cjs.answer).toBe(42)
+    expect(cjs.mode).toBe('production')
+    expect(cjs.default).toEqual({ answer: 42, mode: 'production' })
   }, 120_000)
 
   it('inlines the stand-in for a browser field\'s false', async () => {
