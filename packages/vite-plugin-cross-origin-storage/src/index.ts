@@ -32,6 +32,43 @@ export const RECIPE: number = 2
 /** Id of the ES module wrapper that gives a CommonJS module named exports. */
 const CJS_WRAPPER = '\0cos-cjs-wrapper.mjs'
 
+/**
+ * Id prefix of the ES module that stands in for a `require()` of another
+ * package. It re-exports that package's chunk, so the package keeps one
+ * instance; the `.mjs` suffix makes it an ES module whatever the target is.
+ */
+const REQUIRE_PROXY = '\0cos-require:'
+
+function requireProxyId(target: string): string {
+  return `${REQUIRE_PROXY}${target}.mjs`
+}
+
+function requireProxyTarget(id: string): string {
+  return id.slice(REQUIRE_PROXY.length, -'.mjs'.length)
+}
+
+/**
+ * The proxy for a `require()` of `target`, imported as `specifier`. Its
+ * `module.exports` export is what the `require()` returns: the default export,
+ * which holds `module.exports`, of a CommonJS module, and the namespace of an
+ * ES module, as in Node.
+ */
+function requireProxy(specifier: string, target: string): string {
+  let cjs = false
+  try {
+    cjs = /\.c?js$/.test(target) && isCommonJs(readFileSync(target, 'utf8'))
+  }
+  catch {
+    // A target that cannot be read is treated as an ES module.
+  }
+  return `import ${cjs ? 'm' : '* as m'} from ${JSON.stringify(specifier)}\nexport { m as "module.exports" }\n`
+}
+
+/** Whether a specifier names a package, as opposed to a path or a virtual module. */
+function isBareSpecifier(id: string): boolean {
+  return !/^(?:[./\0#]|[a-z][a-z\d+.-]*:)/i.test(id)
+}
+
 // Resolve the loader entry next to this module: `.mjs` when built (dist),
 // `.ts` when run from source (tests). The plugin rolldown-bundles whichever
 // exists into the injected `<script>`.
@@ -413,8 +450,11 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
     },
     resolveId: {
       order: 'pre',
-      filter: { id: packages },
+      filter: { id: [...packages, /^cos-ext:/] },
       async handler(id, importer, resolveOptions) {
+        if (id.startsWith('cos-ext:')) {
+          return { id, external: true }
+        }
         const resolved = await this.resolve(id, importer, { ...resolveOptions, skipSelf: true })
         if (!resolved) {
           return
@@ -425,11 +465,24 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
         const target = resolved.id.startsWith('cos-ext:') ? resolved.id.slice('cos-ext:'.length) : resolved.id
         collected.add(target)
 
+        // A `require()` cannot load an ES module chunk, so it loads a proxy
+        // module that imports the chunk, bundled into the app.
+        if ((resolveOptions as { kind?: string }).kind === 'require-call') {
+          return requireProxyId(target)
+        }
+
         // Externalise under a synthetic specifier so it never clashes with the
         // real module id elsewhere in the app graph. It is rewritten to a
         // content-addressed specifier in `generateBundle`, once every managed
         // chunk has been hashed bottom-up.
         return { id: `cos-ext:${target}`, external: true }
+      },
+    },
+    load: {
+      filter: { id: /^\0cos-require:/ },
+      handler(id) {
+        const target = requireProxyTarget(id)
+        return requireProxy(`cos-ext:${target}`, target)
       },
     },
     async generateBundle(_outputOptions, bundle) {
@@ -475,6 +528,12 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
                 handler: () => cjsWrapper(input, cjsNames!),
               },
             }, {
+              name: 'cos-require-proxy',
+              load: {
+                filter: { id: /^\0cos-require:/ },
+                handler: id => requireProxy(requireProxyTarget(id), requireProxyTarget(id)),
+              },
+            }, {
               name: 'cos-externalise-deps',
               transform: {
                 filter: { moduleType: ['js', 'jsx', 'ts', 'tsx'], code: 'import.meta.url' },
@@ -485,14 +544,27 @@ export function cosPlugin(options: CosPluginOptions): Plugin {
                 },
               },
               async resolveId(id, importer, { kind }) {
-                // A `require()` cannot load an ES module chunk, so required
-                // files are bundled into the chunk that requires them.
-                if (!importer || (kind !== 'import-statement' && kind !== 'dynamic-import')) {
-                  return null
-                }
                 // The wrapper's import of its CommonJS module is that module,
                 // bundled into the same chunk.
-                if (importer === CJS_WRAPPER) {
+                if (!importer || importer === CJS_WRAPPER) {
+                  return null
+                }
+                // A `require()` of another package goes through a proxy that
+                // imports its chunk, so the package keeps one instance. A
+                // `require()` of a file in the same package bundles the file
+                // into the chunk that requires it.
+                if (kind === 'require-call') {
+                  if (!isBareSpecifier(id)) {
+                    return null
+                  }
+                  const dep = await this.resolve(id, importer, { skipSelf: true })
+                  if (!dep || dep.external || dep.id.startsWith('\0')
+                    || packageNameFromId(dep.id) === packageNameFromId(importer)) {
+                    return null
+                  }
+                  return requireProxyId(dep.id)
+                }
+                if (kind !== 'import-statement' && kind !== 'dynamic-import') {
                   return null
                 }
                 const dep = await this.resolve(id, importer, { skipSelf: true })
