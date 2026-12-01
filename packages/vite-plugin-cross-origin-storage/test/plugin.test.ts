@@ -498,6 +498,26 @@ describe('cosPlugin with package-internal imports', () => {
     expect(cjs.value).toBe(42)
   }, 120_000)
 
+  it('emits no chunk for a module that bundles to nothing', async () => {
+    writePackage('cos-fixture-empty', {
+      'package.json': '{"name":"cos-fixture-empty","type":"module","main":"index.js"}',
+      'index.js': 'import "./types.js"\nexport * from "./types.js"\nexport const answer = 42\nexport const types = () => import("./types.js")\n',
+      'types.js': '// Types only.\nexport {}\n',
+    })
+    const app = await buildApp(
+      'import { answer } from "cos-fixture-empty"\ndocument.title = String(answer)\n',
+      ['cos-fixture-empty'],
+      [],
+    )
+    const [chunk, ...rest] = app.cosChunks()
+    expect(rest).toEqual([])
+    const code = app.read(chunk!)
+    expect(code).not.toContain('cos1:')
+    const empty = await import(/* @vite-ignore */ `data:text/javascript,${encodeURIComponent(code)}`)
+    expect(empty.answer).toBe(42)
+    expect(Object.keys(await empty.types())).toEqual([])
+  }, 120_000)
+
   it('inlines the stand-in for a browser field\'s false', async () => {
     writePackage('cos-fixture-browser-false', {
       'package.json': '{"name":"cos-fixture-browser-false","type":"module","main":"index.js","browser":{"path":false}}',
